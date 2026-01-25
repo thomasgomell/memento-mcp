@@ -77,7 +77,9 @@ export class OpenAIEmbeddingService extends EmbeddingService {
 
     this.apiKey = config.apiKey || process.env.OPENAI_API_KEY || '';
     this.model = config.model || 'text-embedding-3-small';
-    this.dimensions = config.dimensions || 1536; // text-embedding-3-small has 1536 dimensions
+    // Set dimensions based on model if not explicitly provided
+    const defaultDimensions = this.model === 'text-embedding-3-large' ? 3072 : 1536;
+    this.dimensions = config.dimensions || defaultDimensions;
     this.version = config.version || '3.0.0';
     this.apiEndpoint = 'https://api.openai.com/v1/embeddings';
   }

@@ -451,6 +451,72 @@ export async function handleCallToolRequest(
           };
         }
 
+      case 'regenerate_all_embeddings':
+        try {
+          const batchSize = Number(args.batch_size) || 10;
+          const delayMs = Number(args.delay_ms) || 1000;
+          const force = args.force !== false; // Default to true
+
+          // Check if storage provider supports this operation
+          if (
+            !knowledgeGraphManager.storageProvider ||
+            typeof (knowledgeGraphManager.storageProvider as Record<string, unknown>)
+              .regenerateAllEmbeddings !== 'function'
+          ) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: 'Embedding regeneration not supported by this storage provider',
+                },
+              ],
+            };
+          }
+
+          type RegenerateResult = {
+            total: number;
+            processed: number;
+            succeeded: number;
+            failed: number;
+            skipped: number;
+            errors: string[];
+          };
+
+          const result = await (
+            knowledgeGraphManager.storageProvider as Record<
+              string,
+              (options: {
+                batchSize: number;
+                delayMs: number;
+                force: boolean;
+              }) => Promise<RegenerateResult>
+            >
+          ).regenerateAllEmbeddings({ batchSize, delayMs, force });
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    message: 'Embedding regeneration completed',
+                    ...result,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        } catch (error: Error | unknown) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          return {
+            content: [
+              { type: 'text', text: `Error regenerating embeddings: ${errorMessage}` },
+            ],
+          };
+        }
+
       case 'debug_embedding_config':
         // Diagnostic tool to check embedding configuration
         try {

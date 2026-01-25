@@ -401,6 +401,28 @@ export async function handleListToolsRequest(): Promise<{ tools: Array<Record<st
         required: ['entity_name'],
       },
     },
+    {
+      name: 'regenerate_all_embeddings',
+      description:
+        'MAINTENANCE TOOL - DO NOT USE unless explicitly requested by the user. Regenerates embeddings for all entities. Only use after changing embedding models or when embeddings are corrupted. This operation is expensive and time-consuming.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          batch_size: {
+            type: 'number',
+            description: 'Number of entities to process per batch (default: 10)',
+          },
+          delay_ms: {
+            type: 'number',
+            description: 'Delay in milliseconds between batches to respect rate limits (default: 1000)',
+          },
+          force: {
+            type: 'boolean',
+            description: 'If true, regenerate even if embedding already exists (default: true)',
+          },
+        },
+      },
+    },
   ];
 
   // Define the temporal-specific tools

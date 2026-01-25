@@ -10,7 +10,7 @@ import { logger } from './utils/logger.js';
 // Re-export the types and classes for use in other modules
 export * from './KnowledgeGraphManager.js';
 // Export the Relation type
-export { RelationMetadata, Relation } from './types/relation.js';
+export type { RelationMetadata, Relation } from './types/relation.js';
 
 // Initialize storage and create KnowledgeGraphManager
 const storageProvider = initializeStorageProvider();

@@ -917,10 +917,32 @@ export class Neo4jStorageProvider implements StorageProvider {
             // Combine observations
             const allObservations = [...currentObservations, ...newObservations];
 
+            // Generate embedding if embedding service is available
+            let embedding: number[] | null = null;
+            if (this.embeddingService) {
+              try {
+                // Prepare text for embedding
+                const text = Array.isArray(allObservations)
+                  ? allObservations.join('\n')
+                  : '';
+
+                // Generate embedding using the instance's embedding service
+                embedding = await this.embeddingService.generateEmbedding(text);
+                logger.info(`Generated embedding for entity: ${obs.entityName}`);
+              } catch (error) {
+                logger.error(`Failed to generate embedding for entity: ${obs.entityName}`, error);
+                // Continue without embedding if generation fails
+              }
+            } else {
+              logger.warn(
+                `Neo4jStorageProvider: Skipping embedding for entity "${obs.entityName}" - No embedding service available`
+              );
+            }
+
             // Step 3: Mark the old entity and its relationships as invalid
             const invalidateQuery = `
               MATCH (e:Entity {id: $id})
-              SET e.validTo = $now
+              SET e.validTo = $now, e.embedding = null
               WITH e
               OPTIONAL MATCH (e)-[r:RELATES_TO]->()
               WHERE r.validTo IS NULL
@@ -948,7 +970,8 @@ export class Neo4jStorageProvider implements StorageProvider {
                 updatedAt: $now,
                 validFrom: $now,
                 validTo: null,
-                changedBy: $changedBy
+                changedBy: $changedBy,
+                embedding: $embedding
               })
               RETURN e
             `;
@@ -962,6 +985,7 @@ export class Neo4jStorageProvider implements StorageProvider {
               createdAt: currentNode.createdAt,
               now,
               changedBy: null,
+              embedding: embedding // Add embedding directly to entity
             };
 
             await txc.run(createQuery, createParams);
@@ -2267,6 +2291,160 @@ export class Neo4jStorageProvider implements StorageProvider {
       return {
         error: error instanceof Error ? error.message : String(error),
       };
+    }
+  }
+
+  /**
+   * Regenerate embeddings for all entities in the knowledge graph
+   * @param options Configuration options for regeneration
+   * @returns Statistics about the regeneration process
+   */
+  async regenerateAllEmbeddings(options: {
+    batchSize?: number;
+    delayMs?: number;
+    force?: boolean;
+  }): Promise<{
+    total: number;
+    processed: number;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    errors: string[];
+  }> {
+    const batchSize = options.batchSize || 10;
+    const delayMs = options.delayMs || 1000;
+    const force = options.force !== false;
+
+    const result = {
+      total: 0,
+      processed: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      errors: [] as string[],
+    };
+
+    // Check if embedding service is available
+    if (!this.embeddingService) {
+      throw new Error('Embedding service not available');
+    }
+
+    try {
+      // Get all entity names
+      const session = await this.connectionManager.getSession();
+
+      try {
+        const countQuery = `
+          MATCH (e:Entity)
+          WHERE e.validTo IS NULL
+          RETURN count(e) as total
+        `;
+        const countResult = await session.run(countQuery);
+        result.total = countResult.records[0]?.get('total')?.toNumber() || 0;
+
+        if (result.total === 0) {
+          logger.info('No entities found for embedding regeneration');
+          return result;
+        }
+
+        logger.info(`Starting embedding regeneration for ${result.total} entities`);
+
+        // Process in batches
+        let skip = 0;
+
+        while (skip < result.total) {
+          const batchQuery = `
+            MATCH (e:Entity)
+            WHERE e.validTo IS NULL
+            RETURN e.name as name, e.observations as observations, e.embedding as embedding
+            ORDER BY e.name
+            SKIP $skip
+            LIMIT $limit
+          `;
+
+          const batchResult = await session.run(batchQuery, {
+            skip: neo4j.int(skip),
+            limit: neo4j.int(batchSize),
+          });
+
+          for (const record of batchResult.records) {
+            const entityName = record.get('name');
+            const observations = record.get('observations');
+            const existingEmbedding = record.get('embedding');
+
+            result.processed++;
+
+            // Skip if embedding exists and force is false
+            if (!force && existingEmbedding && Array.isArray(existingEmbedding) && existingEmbedding.length > 0) {
+              result.skipped++;
+              logger.debug(`Skipping entity ${entityName} - embedding already exists`);
+              continue;
+            }
+
+            try {
+              // Parse observations
+              let observationsArray: string[] = [];
+              if (observations) {
+                if (typeof observations === 'string') {
+                  try {
+                    observationsArray = JSON.parse(observations);
+                  } catch {
+                    observationsArray = [observations];
+                  }
+                } else if (Array.isArray(observations)) {
+                  observationsArray = observations;
+                }
+              }
+
+              // Generate embedding text
+              const text = observationsArray.length > 0
+                ? observationsArray.join('\n')
+                : entityName;
+
+              // Generate embedding
+              const embedding = await this.embeddingService.generateEmbedding(text);
+
+              // Update entity with new embedding
+              const updateQuery = `
+                MATCH (e:Entity {name: $name})
+                WHERE e.validTo IS NULL
+                SET e.embedding = $embedding, e.updatedAt = $now
+              `;
+
+              await session.run(updateQuery, {
+                name: entityName,
+                embedding: embedding,
+                now: Date.now(),
+              });
+
+              result.succeeded++;
+              logger.debug(`Successfully regenerated embedding for entity: ${entityName}`);
+            } catch (error) {
+              result.failed++;
+              const errorMsg = `Failed to regenerate embedding for ${entityName}: ${error instanceof Error ? error.message : String(error)}`;
+              result.errors.push(errorMsg);
+              logger.error(errorMsg);
+            }
+          }
+
+          skip += batchSize;
+
+          // Add delay between batches to respect rate limits
+          if (skip < result.total && delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+
+          logger.info(`Embedding regeneration progress: ${result.processed}/${result.total}`);
+        }
+      } finally {
+        await session.close();
+      }
+
+      logger.info(`Embedding regeneration completed: ${result.succeeded} succeeded, ${result.failed} failed, ${result.skipped} skipped`);
+      return result;
+    } catch (error) {
+      logger.error('Error during embedding regeneration', error);
+      throw error;
     }
   }
 }
