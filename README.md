@@ -8,6 +8,20 @@ Läuft unverändert gegen **Neo4j** (Community und Enterprise) und gegen **relat
 ([relatedb.ai](https://relatedb.ai), über Bolt; getestet mit 1.2.0 und 1.6.0).
 Keine Schemaänderung: bestehende Memento-Datenbanken bleiben kompatibel.
 
+## Installation auf macOS
+
+Fertiges Installationspaket mit relate als Hintergrunddienst und Eintrag in Claude Desktop:
+siehe [install/macos/README.md](install/macos/README.md).
+
+```bash
+git clone https://github.com/thomasgomell/memento-mcp.git && cd memento-mcp
+./install/macos/install.sh
+```
+
+**Installation durch einen KI-Agenten:** Einem Agenten mit Terminal-Zugriff (z. B. Claude Code)
+genügt der Auftrag „Installiere https://github.com/thomasgomell/memento-mcp auf diesem Mac nach
+AGENTS.md“. Die Schritte, Rückfragen und Prüfungen für Agenten stehen in [AGENTS.md](AGENTS.md).
+
 ## Fehlerbehebungen
 
 - **Relationen nur an aktuellen Versionen.** `create_relations` und `update_relation` hängten
