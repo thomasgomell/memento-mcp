@@ -39,6 +39,11 @@ export async function handleListToolsRequest(): Promise<{ tools: Array<Record<st
                 validFrom: { type: 'number', description: 'Optional validity start timestamp' },
                 validTo: { type: 'number', description: 'Optional validity end timestamp' },
                 changedBy: { type: 'string', description: 'Optional user/system identifier' },
+                allowDuplicate: {
+                  type: 'boolean',
+                  description:
+                    'Only set to true after checking: create even though a similarly named entity exists (duplicate protection).',
+                },
               },
               required: ['name', 'entityType', 'observations'],
             },
@@ -321,15 +326,17 @@ export async function handleListToolsRequest(): Promise<{ tools: Array<Record<st
     },
     {
       name: 'search_nodes',
-      description: 'Search for nodes in your Memento MCP knowledge graph memory based on a query',
+      description:
+        'Search for nodes in your Memento MCP knowledge graph memory based on a query. Every word of the query must occur (in name, type or observations). Result has truncated=true if the limit was hit.',
       inputSchema: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
             description:
-              'The search query to match against entity names, types, and observation content',
+              'Words to match against entity names, types, and observation content (all words must occur)',
           },
+          limit: { type: 'number', description: 'Maximum number of entities (default 100)' },
         },
         required: ['query'],
       },
@@ -399,6 +406,48 @@ export async function handleListToolsRequest(): Promise<{ tools: Array<Record<st
           },
         },
         required: ['entity_name'],
+      },
+    },
+    {
+      name: 'maintenance_report',
+      description:
+        'Read-only health report of the knowledge graph: relations on closed versions, duplicate relations, possible duplicate entities, duplicate observations, missing embeddings, isolated entities, stale open items (OFFEN/ZU KLÄREN/TODO) and relation type variants. Changes nothing. Use when the user asks to check or clean up ("Brain aufräumen").',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          staleDays: { type: 'number', description: 'Open items older than this many days are reported (default 30)' },
+          sampleSize: { type: 'number', description: 'Max. examples per category (default 25)' },
+        },
+      },
+    },
+    {
+      name: 'maintenance_fix',
+      description:
+        'Repairs only unambiguous issues: relations on closed versions and duplicate relations (soft-closed, history kept), word-for-word duplicate observations, missing embeddings. dryRun defaults to TRUE: always run a dry run first and show the user the result.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dryRun: { type: 'boolean', description: 'Default true. Set false only to apply.' },
+          actions: {
+            type: 'array',
+            items: { type: 'string', enum: ['relations', 'duplicate_observations', 'embeddings'] },
+            description: 'Subset of actions (default all)',
+          },
+        },
+      },
+    },
+    {
+      name: 'merge_entities',
+      description:
+        'Merges duplicate entities into a target: observations are united (no exact duplicates), relations are moved to the target, sources are soft-closed (history kept, mergedInto set). dryRun defaults to TRUE. Only run with dryRun false after the USER has explicitly confirmed that the entities are the same.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'Name of the entity to keep' },
+          sources: { type: 'array', items: { type: 'string' }, description: 'Names of the duplicates to merge into target' },
+          dryRun: { type: 'boolean', description: 'Default true. Set false only after user confirmation.' },
+        },
+        required: ['target', 'sources'],
       },
     },
     {

@@ -73,6 +73,8 @@ export interface KnowledgeGraph {
   total?: number;
   timeTaken?: number;
   diagnostics?: Record<string, unknown>;
+  /** true if a search hit its limit and more results exist */
+  truncated?: boolean;
 }
 
 // Re-export search types
@@ -679,9 +681,9 @@ export class KnowledgeGraphManager {
     }
   }
 
-  async searchNodes(query: string): Promise<KnowledgeGraph> {
+  async searchNodes(query: string, options: { limit?: number } = {}): Promise<KnowledgeGraph> {
     if (this.storageProvider) {
-      return this.storageProvider.searchNodes(query);
+      return this.storageProvider.searchNodes(query, options);
     }
 
     // Fallback to file-based implementation
@@ -842,7 +844,7 @@ export class KnowledgeGraphManager {
     }
 
     // Generate embedding for the query
-    const embedding = await embeddingService.generateEmbedding(query);
+    const embedding = await embeddingService.generateQueryEmbedding(query);
 
     // If we have a vector store, use it directly
     try {
@@ -927,7 +929,7 @@ export class KnowledgeGraphManager {
           if (this.embeddingJobManager) {
             const embeddingService = this.embeddingJobManager['embeddingService'];
             if (embeddingService) {
-              const queryVector = await embeddingService.generateEmbedding(query);
+              const queryVector = await embeddingService.generateQueryEmbedding(query);
               return this.storageProvider.semanticSearch(query, {
                 ...options,
                 queryVector,

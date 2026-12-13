@@ -85,7 +85,13 @@ export async function handleCallToolRequest(
           content: [
             {
               type: 'text',
-              text: JSON.stringify(await knowledgeGraphManager.searchNodes(args.query), null, 2),
+              text: JSON.stringify(
+                await knowledgeGraphManager.searchNodes(args.query, {
+                  limit: typeof args.limit === 'number' ? args.limit : undefined,
+                }),
+                null,
+                2
+              ),
             },
           ],
         };
@@ -366,7 +372,7 @@ export async function handleCallToolRequest(
             minSimilarity: args.min_similarity || 0.6,
             entityTypes: args.entity_types || [],
             hybridSearch: args.hybrid_search !== undefined ? args.hybrid_search : true,
-            semanticWeight: args.semantic_weight || 0.6,
+            semanticWeight: typeof args.semantic_weight === 'number' ? args.semantic_weight : 0.6,
             semanticSearch: true,
           };
 
@@ -450,6 +456,39 @@ export async function handleCallToolRequest(
             content: [{ type: 'text', text: `Error retrieving entity embedding: ${errorMessage}` }],
           };
         }
+
+      case 'maintenance_report':
+      case 'maintenance_fix':
+      case 'merge_entities': {
+        const provider = knowledgeGraphManager.storageProvider as unknown as {
+          getMaintenance?: () => {
+            report: (o: Record<string, unknown>) => Promise<unknown>;
+            fix: (o: Record<string, unknown>) => Promise<unknown>;
+            merge: (t: string, s: string[], o: Record<string, unknown>) => Promise<unknown>;
+          };
+        };
+        if (!provider || typeof provider.getMaintenance !== 'function') {
+          return { content: [{ type: 'text', text: 'Maintenance is only available with the Neo4j/relate storage provider.' }] };
+        }
+        const m = provider.getMaintenance();
+        let result: unknown;
+        if (name === 'maintenance_report') {
+          result = await m.report({
+            staleDays: typeof args.staleDays === 'number' ? args.staleDays : undefined,
+            sampleSize: typeof args.sampleSize === 'number' ? args.sampleSize : undefined,
+          });
+        } else if (name === 'maintenance_fix') {
+          result = await m.fix({
+            dryRun: args.dryRun !== false,
+            actions: Array.isArray(args.actions) ? (args.actions as string[]) : undefined,
+          });
+        } else {
+          result = await m.merge(String(args.target), (args.sources as string[]) || [], {
+            dryRun: args.dryRun !== false,
+          });
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      }
 
       case 'regenerate_all_embeddings':
         try {

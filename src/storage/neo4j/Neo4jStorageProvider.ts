@@ -10,6 +10,9 @@ import { logger } from '../../utils/logger.js';
 import neo4j from 'neo4j-driver';
 import { Neo4jVectorStore } from './Neo4jVectorStore.js';
 import { EmbeddingServiceFactory } from '../../embeddings/EmbeddingServiceFactory.js';
+import { buildEntityEmbeddingText } from '../../embeddings/entityText.js';
+import { findDuplicateNames } from './duplicates.js';
+import { Neo4jMaintenance } from './Neo4jMaintenance.js';
 import type { EmbeddingService } from '../../embeddings/EmbeddingService.js';
 
 /**
@@ -110,6 +113,156 @@ export class Neo4jStorageProvider implements StorageProvider {
   };
   private vectorStore: Neo4jVectorStore;
   private embeddingService: EmbeddingService | null = null;
+  /** Volltext-Index fuer search_nodes (nur mit MEMENTO_FULLTEXT_SEARCH=true) */
+  private fulltextState: 'unknown' | 'ready' | 'unavailable' = 'unknown';
+  private static readonly FULLTEXT_INDEX = 'entity_fulltext';
+  /** Woerter ohne Suchwert fuer den Stichwortteil der Hybridsuche (deutsch/englisch). */
+  private static readonly STOPWORDS = new Set(
+    (
+      'der die das den dem des ein eine einen einem einer eines und oder aber auch auf aus bei bis ' +
+      'fuer für mit nach von vor zu zum zur im in am an ist sind war waren wird werden wurde hat haben ' +
+      'hatte ich du er sie es wir ihr mein meine dein sein ihre unser wer wie was wann wo warum welche ' +
+      'welcher welches gibt noch nicht kein keine nur schon sehr mehr als dass ob wenn dann denn doch ' +
+      'mal man sich alle alles kann koennen können soll sollte muss the and for with from what when where ' +
+      'who which how are was were has have this that'
+    ).split(/\s+/)
+  );
+
+  /**
+   * Stichwortteil der Hybridsuche: jedes relevante Wort (ODER) als Teilwort in Name, Typ oder
+   * Beobachtungen. Score = Anteil der gefundenen Woerter, Treffer im Namen zaehlen staerker.
+   */
+  private async keywordScores(
+    query: string,
+    entityTypes: string[] | undefined,
+    k: number
+  ): Promise<Map<string, number>> {
+    const esc = (w: string) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const words = Array.from(
+      new Set(
+        String(query)
+          .toLowerCase()
+          .split(/[^\p{L}\p{N}]+/u)
+          .filter((w) => w.length >= 3 && !Neo4jStorageProvider.STOPWORDS.has(w))
+      )
+    ).slice(0, 8);
+    const scores = new Map<string, number>();
+    if (words.length === 0) return scores;
+    const parameters: Record<string, unknown> = { k: neo4j.int(k), n: words.length };
+    const any: string[] = [];
+    const inName: string[] = [];
+    words.forEach((w, i) => {
+      parameters[`w${i}`] = `(?i).*${esc(w)}.*`;
+      any.push(
+        `(CASE WHEN e.name =~ $w${i} OR e.entityType =~ $w${i} OR e.observations =~ $w${i} THEN 1 ELSE 0 END)`
+      );
+      inName.push(`(CASE WHEN e.name =~ $w${i} THEN 1 ELSE 0 END)`);
+    });
+    let typeFilter = '';
+    if (entityTypes && entityTypes.length > 0) {
+      typeFilter = 'AND e.entityType IN $entityTypes';
+      parameters.entityTypes = entityTypes;
+    }
+    const result = await this.connectionManager.executeQuery(
+      `
+      MATCH (e:Entity)
+      WHERE e.validTo IS NULL ${typeFilter}
+      WITH e, ${any.join(' + ')} AS hits, ${inName.join(' + ')} AS nameHits
+      WHERE hits > 0
+      RETURN e.name AS name, (toFloat(hits) + 0.5 * nameHits) / (1.5 * $n) AS kw
+      ORDER BY kw DESC
+      LIMIT $k
+      `,
+      parameters
+    );
+    for (const r of result.records) {
+      scores.set(r.get('name') as string, Number(r.get('kw')));
+    }
+    return scores;
+  }
+
+  /**
+   * Echte Hybridsuche: Vektor- und Stichworttreffer werden per gewichteter Reciprocal Rank Fusion
+   * zusammengefuehrt (semanticWeight = Anteil der Vektorsuche, Standard 0.6). Jede Entitaet traegt
+   * score (kombiniert, 0..1), vectorScore, keywordScore und matchedBy.
+   */
+  private async hybridSemanticSearch(
+    query: string,
+    options: SearchOptions & Neo4jSemanticSearchOptions
+  ): Promise<KnowledgeGraphWithDiagnostics> {
+    const limit = Math.max(1, Math.floor(options.limit || 10));
+    const k = Neo4jStorageProvider.vectorK(limit);
+    const w = Math.min(1, Math.max(0, options.semanticWeight ?? 0.6));
+
+    const vectorScores = new Map<string, number>();
+    try {
+      const vec = await this.semanticSearch(query, { ...options, hybridSearch: false, limit: k });
+      for (const e of vec.entities as Array<{ name: string; score?: number }>) {
+        if (typeof e.score === 'number') vectorScores.set(e.name, e.score);
+      }
+    } catch (error) {
+      logger.warn('Hybridsuche: Vektorteil fehlgeschlagen, nur Stichworte', error);
+    }
+    let keyword = new Map<string, number>();
+    try {
+      keyword = await this.keywordScores(query, options.entityTypes, k);
+    } catch (error) {
+      logger.warn('Hybridsuche: Stichwortteil fehlgeschlagen, nur Vektor', error);
+    }
+
+    const rank = (m: Map<string, number>) =>
+      new Map(
+        Array.from(m.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([n], i) => [n, i + 1] as [string, number])
+      );
+    const rv = rank(vectorScores);
+    const rk = rank(keyword);
+    const RRF = 60;
+    const fused = new Map<string, number>();
+    for (const n of new Set([...rv.keys(), ...rk.keys()])) {
+      const a = rv.has(n) ? w / (RRF + rv.get(n)!) : 0;
+      const b = rk.has(n) ? (1 - w) / (RRF + rk.get(n)!) : 0;
+      fused.set(n, (a + b) * (RRF + 1)); // 1.0 = Platz 1 in beiden Listen
+    }
+    const top = Array.from(fused.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit);
+    if (top.length === 0) return { entities: [], relations: [] };
+
+    const graph = await this.openNodes(top.map(([n]) => n));
+    const round = (x: number | undefined) => (x === undefined ? undefined : Math.round(x * 10000) / 10000);
+    const entities = graph.entities
+      .map((e) => ({
+        ...e,
+        score: round(fused.get(e.name)),
+        vectorScore: round(vectorScores.get(e.name)),
+        keywordScore: round(keyword.get(e.name)),
+        matchedBy: [
+          ...(vectorScores.has(e.name) ? ['semantisch'] : []),
+          ...(keyword.has(e.name) ? ['stichwort'] : []),
+        ],
+      }))
+      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    return { ...graph, entities: entities as KnowledgeGraph['entities'] };
+  }
+
+  /**
+   * Sortiert die Entitaeten eines Ergebnisses nach dem Score der Vektorsuche (absteigend)
+   * und gibt den Score je Entitaet mit aus (Feld "score").
+   */
+  static rankByScore(graph: KnowledgeGraph, scores: Map<string, number>): KnowledgeGraph {
+    const entities = graph.entities
+      .map((e) => ({ ...e, score: scores.get(e.name) }))
+      .sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
+    return { ...graph, entities: entities as KnowledgeGraph['entities'] };
+  }
+
+  /** Kandidatenzahl fuer die Vektorsuche: mindestens 4-fach bzw. 40, hoechstens 500. */
+  static vectorK(limit: number): number {
+    const l = Math.max(1, Math.floor(limit));
+    return Math.min(500, Math.max(l * 4, 40));
+  }
 
   /**
    * Create a new Neo4jStorageProvider
@@ -306,7 +459,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       // Load relations query
       const relationQuery = `
         MATCH (from:Entity)-[r:RELATES_TO]->(to:Entity)
-        WHERE r.validTo IS NULL
+        WHERE r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
         RETURN from.name AS fromName, to.name AS toName, r
       `;
 
@@ -412,8 +565,8 @@ export class Neo4jStorageProvider implements StorageProvider {
             // Create relation
             await txc.run(
               `
-              MATCH (from:Entity {name: $fromName})
-              MATCH (to:Entity {name: $toName})
+              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
               CREATE (from)-[r:RELATES_TO {
                 id: $id,
                 relationType: $relationType,
@@ -453,6 +606,52 @@ export class Neo4jStorageProvider implements StorageProvider {
   }
 
   /**
+   * Volltextsuche aktiv? Opt-in per Umgebungsvariable, damit andere Datenbanken
+   * (z. B. Neo4j fuer aikux) unveraendert beim Regex-Scan bleiben.
+   */
+  private fulltextEnabled(): boolean {
+    return process.env.MEMENTO_FULLTEXT_SEARCH === 'true' && this.fulltextState !== 'unavailable';
+  }
+
+  /** Legt den Volltext-Index einmalig an; bei Fehler wird dauerhaft auf Regex zurueckgefallen. */
+  private async ensureFulltextIndex(): Promise<boolean> {
+    if (this.fulltextState === 'ready') return true;
+    if (this.fulltextState === 'unavailable') return false;
+    try {
+      await this.connectionManager.executeQuery(
+        `CREATE FULLTEXT INDEX ${Neo4jStorageProvider.FULLTEXT_INDEX} IF NOT EXISTS
+         FOR (e:Entity) ON EACH [e.name, e.entityType, e.observations]`,
+        {}
+      );
+      this.fulltextState = 'ready';
+      logger.info('Volltext-Index fuer search_nodes bereit');
+      return true;
+    } catch (error) {
+      this.fulltextState = 'unavailable';
+      logger.error('Volltext-Index nicht verfuegbar, search_nodes nutzt Regex-Scan', error);
+      return false;
+    }
+  }
+
+  /**
+   * Baut die Volltext-Abfrage: jedes Suchwort wird in Buchstaben-/Ziffernfolgen zerlegt,
+   * jede Folge als exakter Begriff und als Praefix (Begriff*). Die Begriffe sind ODER-verknuepft;
+   * die UND-Bedingung (jedes Wort muss vorkommen) prueft danach der bisherige Regex-Filter
+   * auf der kleinen Kandidatenmenge.
+   */
+  private buildFulltextQuery(words: string[]): string | null {
+    const terms = new Set<string>();
+    for (const w of words) {
+      for (const t of w.toLowerCase().split(/[^\p{L}\p{N}]+/u)) {
+        if (!t) continue;
+        terms.add(t);
+        terms.add(`${t}*`);
+      }
+    }
+    return terms.size > 0 ? Array.from(terms).join(' ') : null;
+  }
+
+  /**
    * Search for nodes in the graph that match the query
    * @param query The search query string
    * @param options Optional search parameters
@@ -462,11 +661,22 @@ export class Neo4jStorageProvider implements StorageProvider {
       const startTime = Date.now();
 
       // Prepare search parameters
-      const rawLimit = options.limit || 10;
+      const rawLimit = options.limit || 100;
+      // Split the query into words; every word must occur (in name, type or observations).
+      // Regex special characters are escaped so that e.g. "Hauptstr." or "(DG)" work.
+      const words = String(query)
+        .split(/[\s,;]+/)
+        .map((w) => w.trim())
+        .filter((w) => w.length > 0)
+        .slice(0, 8);
+      const esc = (w: string) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const parameters: Record<string, unknown> = {
-        query: `(?i).*${query}.*`, // Case-insensitive regex pattern
-        limit: neo4j.int(Math.floor(rawLimit)),
+        limit: neo4j.int(Math.floor(rawLimit) + 1),
       };
+      const wordConditions = (words.length > 0 ? words : [String(query)]).map((w, i) => {
+        parameters[`w${i}`] = `(?i).*${esc(w)}.*`;
+        return `(e.name =~ $w${i} OR e.entityType =~ $w${i} OR e.observations =~ $w${i})`;
+      });
 
       // Add entity type filter if provided
       let entityTypeFilter = '';
@@ -475,24 +685,55 @@ export class Neo4jStorageProvider implements StorageProvider {
         parameters.entityTypes = options.entityTypes;
       }
 
-      // Build the search query
+      // Build the search query (Regex-Scan ueber alle Entitaeten)
       const searchQuery = `
         MATCH (e:Entity)
-        WHERE (e.name =~ $query OR e.entityType =~ $query OR e.observations =~ $query)
+        WHERE ${wordConditions.join(' AND ')}
         ${entityTypeFilter}
         AND e.validTo IS NULL
         RETURN e
         LIMIT $limit
       `;
 
-      // Execute the search
-      const result = await this.connectionManager.executeQuery(searchQuery, parameters);
+      // Execute the search: zuerst Volltext-Index (Kandidaten nach Relevanz), Regex-Filter
+      // fuer die UND-Bedingung. Kein Treffer oder Fehler -> bisheriger Regex-Scan.
+      let result: Awaited<ReturnType<typeof this.connectionManager.executeQuery>> | null = null;
+      const ftQuery = this.fulltextEnabled() ? this.buildFulltextQuery(words) : null;
+      if (ftQuery && (await this.ensureFulltextIndex())) {
+        try {
+          const ftResult = await this.connectionManager.executeQuery(
+            `
+            CALL db.index.fulltext.queryNodes('${Neo4jStorageProvider.FULLTEXT_INDEX}', $ftQuery, {limit: 1000})
+            YIELD node AS e, score
+            WHERE ${wordConditions.join(' AND ')}
+            ${entityTypeFilter}
+            AND e.validTo IS NULL
+            RETURN e
+            ORDER BY score DESC
+            LIMIT $limit
+            `,
+            { ...parameters, ftQuery }
+          );
+          if (ftResult.records.length > 0) {
+            result = ftResult;
+          }
+        } catch (ftError) {
+          logger.warn('Volltextsuche fehlgeschlagen, nutze Regex-Scan', ftError);
+        }
+      }
+      if (!result) {
+        result = await this.connectionManager.executeQuery(searchQuery, parameters);
+      }
 
       // Process entity results
-      const entities = result.records.map((record) => {
+      let entities = result.records.map((record) => {
         const node = record.get('e').properties;
         return this.nodeToEntity(node);
       });
+      const truncated = entities.length > Math.floor(rawLimit);
+      if (truncated) {
+        entities = entities.slice(0, Math.floor(rawLimit));
+      }
 
       // Get relations between found entities
       const entityNames = entities.map((e) => e.name);
@@ -501,7 +742,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           MATCH (from:Entity)-[r:RELATES_TO]->(to:Entity)
           WHERE from.name IN $entityNames
           AND to.name IN $entityNames
-          AND r.validTo IS NULL
+          AND r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
           RETURN from.name AS fromName, to.name AS toName, r
         `;
 
@@ -525,6 +766,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           entities,
           relations,
           total: entities.length,
+          truncated,
           timeTaken,
         };
       }
@@ -536,6 +778,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         entities,
         relations: [],
         total: entities.length,
+        truncated,
         timeTaken,
       };
     } catch (error) {
@@ -578,7 +821,7 @@ export class Neo4jStorageProvider implements StorageProvider {
         MATCH (from:Entity)-[r:RELATES_TO]->(to:Entity)
         WHERE from.name IN $names
         AND to.name IN $names
-        AND r.validTo IS NULL
+        AND r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
         RETURN from.name AS fromName, to.name AS toName, r
       `;
 
@@ -610,6 +853,27 @@ export class Neo4jStorageProvider implements StorageProvider {
   }
 
   /**
+   * Finds existing current entities that probably describe the same thing as `name`.
+   * Rules: names in the form "Surname, Firstname" match on the surname; other names
+   * match when at least 80% of their significant words (incl. numbers) are shared.
+   */
+  /** Maintenance operations (maintenance_report / maintenance_fix / merge_entities) */
+  getMaintenance(): Neo4jMaintenance {
+    return new Neo4jMaintenance(this.connectionManager, this.embeddingService);
+  }
+
+  async findPossibleDuplicates(name: string): Promise<{ name: string; entityType: string }[]> {
+    const result = await this.connectionManager.executeQuery(
+      'MATCH (e:Entity) WHERE e.validTo IS NULL RETURN e.name AS name, e.entityType AS entityType',
+      {}
+    );
+    return findDuplicateNames(
+      name,
+      result.records.map((r) => ({ name: r.get('name'), entityType: r.get('entityType') }))
+    );
+  }
+
+  /**
    * Create new entities in the knowledge graph
    * @param entities Array of entities to create
    */
@@ -618,6 +882,28 @@ export class Neo4jStorageProvider implements StorageProvider {
     try {
       if (!entities || entities.length === 0) {
         return [];
+      }
+
+      // Duplicate protection: refuse to create an entity that probably already exists
+      // under a different name, unless explicitly allowed (allowDuplicate: true).
+      const conflicts: string[] = [];
+      for (const entity of entities) {
+        if (entity.allowDuplicate === true) continue;
+        const dups = await this.findPossibleDuplicates(entity.name);
+        if (dups.length > 0) {
+          conflicts.push(
+            `"${entity.name}" -> moegliche Duplikate: ${dups
+              .map((d) => `"${d.name}" (${d.entityType})`)
+              .join(', ')}`
+          );
+        }
+      }
+      if (conflicts.length > 0) {
+        throw new Error(
+          `DUPLIKAT-SCHUTZ: Nichts angelegt. ${conflicts.join('; ')}. ` +
+            'Bestehende Entitaet mit add_observations ergaenzen oder, wenn es wirklich eine andere ist, ' +
+            'mit allowDuplicate: true anlegen.'
+        );
       }
 
       const session = await this.connectionManager.getSession();
@@ -648,9 +934,11 @@ export class Neo4jStorageProvider implements StorageProvider {
             if (this.embeddingService) {
               try {
                 // Prepare text for embedding
-                const text = Array.isArray(entity.observations)
-                  ? entity.observations.join('\n')
-                  : '';
+                const text = buildEntityEmbeddingText(
+                  entity.name,
+                  entity.entityType,
+                  entity.observations || []
+                );
 
                 // Generate embedding using the instance's embedding service
                 embedding = await this.embeddingService.generateEmbedding(text);
@@ -754,8 +1042,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
             // Check if entities exist
             const checkQuery = `
-              MATCH (from:Entity {name: $fromName})
-              MATCH (to:Entity {name: $toName})
+              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
               RETURN from, to
             `;
 
@@ -792,8 +1080,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
             // Create relation query
             const createQuery = `
-              MATCH (from:Entity {name: $fromName})
-              MATCH (to:Entity {name: $toName})
+              MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+              MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
               CREATE (from)-[r:RELATES_TO {
                 id: $id,
                 relationType: $relationType,
@@ -922,9 +1210,11 @@ export class Neo4jStorageProvider implements StorageProvider {
             if (this.embeddingService) {
               try {
                 // Prepare text for embedding
-                const text = Array.isArray(allObservations)
-                  ? allObservations.join('\n')
-                  : '';
+                const text = buildEntityEmbeddingText(
+                  currentNode.name,
+                  currentNode.entityType,
+                  allObservations
+                );
 
                 // Generate embedding using the instance's embedding service
                 embedding = await this.embeddingService.generateEmbedding(text);
@@ -1112,14 +1402,32 @@ export class Neo4jStorageProvider implements StorageProvider {
         const txc = session.beginTransaction();
 
         try {
-          // Delete entities and their relations
-          const deleteQuery = `
-            MATCH (e:Entity)
-            WHERE e.name IN $names
-            DETACH DELETE e
-          `;
-
-          await txc.run(deleteQuery, { names: entityNames });
+          if (process.env.MEMENTO_SOFT_DELETE === 'false') {
+            // Legacy behaviour (hard delete) for databases shared with apps that do not filter validTo
+            await txc.run('MATCH (e:Entity) WHERE e.name IN $names DETACH DELETE e', { names: entityNames });
+            await txc.commit();
+            return;
+          }
+          // Soft delete: close current versions and their relations, keep history
+          const now = Date.now();
+          await txc.run(
+            `MATCH (e:Entity)-[r:RELATES_TO]->(:Entity)
+             WHERE e.name IN $names AND e.validTo IS NULL AND r.validTo IS NULL
+             SET r.validTo = $now`,
+            { names: entityNames, now }
+          );
+          await txc.run(
+            `MATCH (:Entity)-[r:RELATES_TO]->(e:Entity)
+             WHERE e.name IN $names AND e.validTo IS NULL AND r.validTo IS NULL
+             SET r.validTo = $now`,
+            { names: entityNames, now }
+          );
+          await txc.run(
+            `MATCH (e:Entity)
+             WHERE e.name IN $names AND e.validTo IS NULL
+             SET e.validTo = $now, e.embedding = null`,
+            { names: entityNames, now }
+          );
 
           // Commit transaction
           await txc.commit();
@@ -1180,60 +1488,104 @@ export class Neo4jStorageProvider implements StorageProvider {
               continue;
             }
 
-            // Get entity properties
             const currentNode = getResult.records[0].get('e').properties;
-            const currentObservations = JSON.parse(currentNode.observations || '[]');
-
-            // Step 2: Remove the observations
+            const currentObservations: string[] = JSON.parse(currentNode.observations || '[]');
             const updatedObservations = currentObservations.filter(
               (obs: string) => !deletion.observations.includes(obs)
             );
 
-            // Step 3: Create a new version of the entity with updated observations
+            // Nothing to delete -> no new version
+            if (updatedObservations.length === currentObservations.length) {
+              continue;
+            }
+
             const now = Date.now();
-            const newVersion = (currentNode.version || 0) + 1;
             const newEntityId = uuidv4();
 
-            // Step 4: Mark the old entity as invalid
-            const invalidateQuery = `
-              MATCH (e:Entity {id: $id})
-              SET e.validTo = $now
-            `;
+            // Step 2: Embedding for the new version (name + type + remaining observations)
+            let embedding: number[] | null = null;
+            if (this.embeddingService) {
+              try {
+                embedding = await this.embeddingService.generateEmbedding(
+                  buildEntityEmbeddingText(currentNode.name, currentNode.entityType, updatedObservations)
+                );
+              } catch (error) {
+                logger.error(`Failed to generate embedding for entity: ${deletion.entityName}`, error);
+              }
+            }
 
-            await txc.run(invalidateQuery, {
-              id: currentNode.id,
-              now,
-            });
+            // Step 3: Create the new version
+            await txc.run(
+              `CREATE (e:Entity {
+                id: $id, name: $name, entityType: $entityType, observations: $observations,
+                version: $version, createdAt: $createdAt, updatedAt: $now, validFrom: $now,
+                validTo: null, changedBy: $changedBy, embedding: $embedding
+              })`,
+              {
+                id: newEntityId,
+                name: currentNode.name,
+                entityType: currentNode.entityType,
+                observations: JSON.stringify(updatedObservations),
+                version: (currentNode.version || 0) + 1,
+                createdAt: currentNode.createdAt,
+                now,
+                changedBy: null,
+                embedding,
+              }
+            );
 
-            // Step 5: Create the new version
-            const createQuery = `
-              CREATE (e:Entity {
-                id: $id,
-                name: $name,
-                entityType: $entityType,
-                observations: $observations,
-                version: $version,
-                createdAt: $createdAt,
-                updatedAt: $now,
-                validFrom: $now,
-                validTo: null,
-                changedBy: $changedBy
-              })
-              RETURN e
-            `;
+            // Step 4: Copy current relations to the new version
+            for (const dir of ['out', 'in']) {
+              const relQuery =
+                dir === 'out'
+                  ? `MATCH (old:Entity {id: $oldId})-[r:RELATES_TO]->(other:Entity)
+                     WHERE r.validTo IS NULL AND other.validTo IS NULL
+                     RETURN r, other.id AS otherId`
+                  : `MATCH (other:Entity)-[r:RELATES_TO]->(old:Entity {id: $oldId})
+                     WHERE r.validTo IS NULL AND other.validTo IS NULL
+                     RETURN r, other.id AS otherId`;
+              const rels = await txc.run(relQuery, { oldId: currentNode.id });
+              for (const rec of rels.records) {
+                const p = rec.get('r').properties;
+                const otherId = rec.get('otherId');
+                await txc.run(
+                  `MATCH (a:Entity {id: $fromId}) MATCH (b:Entity {id: $toId})
+                   CREATE (a)-[r:RELATES_TO {
+                     id: $id, relationType: $relationType, strength: $strength,
+                     confidence: $confidence, metadata: $metadata, version: $version,
+                     createdAt: $createdAt, updatedAt: $now, validFrom: $now,
+                     validTo: null, changedBy: $changedBy
+                   }]->(b)`,
+                  {
+                    fromId: dir === 'out' ? newEntityId : otherId,
+                    toId: dir === 'out' ? otherId : newEntityId,
+                    id: uuidv4(),
+                    relationType: p.relationType,
+                    strength: p.strength ?? null,
+                    confidence: p.confidence ?? null,
+                    metadata: p.metadata ?? null,
+                    version: p.version || 1,
+                    createdAt: p.createdAt || now,
+                    now,
+                    changedBy: null,
+                  }
+                );
+              }
+            }
 
-            const createParams = {
-              id: newEntityId,
-              name: currentNode.name,
-              entityType: currentNode.entityType,
-              observations: JSON.stringify(updatedObservations),
-              version: newVersion,
-              createdAt: currentNode.createdAt,
-              now,
-              changedBy: null,
-            };
-
-            await txc.run(createQuery, createParams);
+            // Step 5: Close the old version and its relations
+            await txc.run(
+              `MATCH (e:Entity {id: $id})-[r:RELATES_TO]->() WHERE r.validTo IS NULL SET r.validTo = $now`,
+              { id: currentNode.id, now }
+            );
+            await txc.run(
+              `MATCH ()-[r:RELATES_TO]->(e:Entity {id: $id}) WHERE r.validTo IS NULL SET r.validTo = $now`,
+              { id: currentNode.id, now }
+            );
+            await txc.run(
+              `MATCH (e:Entity {id: $id}) SET e.validTo = $now, e.embedding = null`,
+              { id: currentNode.id, now }
+            );
           }
 
           // Commit transaction
@@ -1272,13 +1624,20 @@ export class Neo4jStorageProvider implements StorageProvider {
         try {
           for (const relation of relations) {
             // Delete relation query
-            const deleteQuery = `
+            const deleteQuery =
+              process.env.MEMENTO_SOFT_DELETE === 'false'
+                ? `MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
+                   WHERE r.relationType = $relationType AND $now IS NOT NULL
+                   DELETE r`
+                : `
               MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
               WHERE r.relationType = $relationType
-              DELETE r
+              AND r.validTo IS NULL
+              SET r.validTo = $now
             `;
 
             await txc.run(deleteQuery, {
+              now: Date.now(),
               fromName: relation.from,
               toName: relation.to,
               relationType: relation.relationType,
@@ -1345,7 +1704,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       const query = `
         MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
         WHERE r.relationType = $relationType
-        AND r.validTo IS NULL
+        AND r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
         RETURN r, from, to
       `;
 
@@ -1391,7 +1750,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           const getQuery = `
             MATCH (from:Entity {name: $fromName})-[r:RELATES_TO]->(to:Entity {name: $toName})
             WHERE r.relationType = $relationType
-            AND r.validTo IS NULL
+            AND r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
             RETURN r
           `;
 
@@ -1430,8 +1789,8 @@ export class Neo4jStorageProvider implements StorageProvider {
 
           // Step 4: Create the new version of the relation
           const createQuery = `
-            MATCH (from:Entity {name: $fromName})
-            MATCH (to:Entity {name: $toName})
+            MATCH (from:Entity {name: $fromName}) WHERE from.validTo IS NULL
+            MATCH (to:Entity {name: $toName}) WHERE to.validTo IS NULL
             CREATE (from)-[r:RELATES_TO {
               id: $id,
               relationType: $relationType,
@@ -1654,7 +2013,7 @@ export class Neo4jStorageProvider implements StorageProvider {
       // Load relations and apply decay
       const relationQuery = `
         MATCH (from:Entity)-[r:RELATES_TO]->(to:Entity)
-        WHERE r.validTo IS NULL
+        WHERE r.validTo IS NULL AND from.validTo IS NULL AND to.validTo IS NULL
         RETURN r, from.name AS fromName, to.name AS toName
       `;
 
@@ -1833,9 +2192,12 @@ export class Neo4jStorageProvider implements StorageProvider {
           YIELD node, score
           RETURN node.name AS name, node.entityType AS entityType, score
           ORDER BY score DESC
+          LIMIT $outLimit
         `,
           {
-            limit: neo4j.int(Math.floor(limit)),
+            // Oversampling: approximativer Index -> mehr Kandidaten holen, danach kuerzen
+            limit: neo4j.int(Neo4jStorageProvider.vectorK(limit)),
+            outLimit: neo4j.int(Math.floor(limit)),
             embedding: queryVector,
           }
         );
@@ -1884,6 +2246,9 @@ export class Neo4jStorageProvider implements StorageProvider {
     query: string,
     options: SearchOptions & Neo4jSemanticSearchOptions = {}
   ): Promise<KnowledgeGraphWithDiagnostics> {
+    if (options.hybridSearch) {
+      return this.hybridSemanticSearch(query, options);
+    }
     try {
       // Create diagnostics object for debugging
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1978,7 +2343,7 @@ export class Neo4jStorageProvider implements StorageProvider {
             status: 'started',
           });
 
-          options.queryVector = await this.embeddingService.generateEmbedding(query);
+          options.queryVector = await this.embeddingService.generateQueryEmbedding(query);
 
           diagnostics.stepsTaken.push({
             step: 'generateQueryEmbedding',
@@ -2040,9 +2405,11 @@ export class Neo4jStorageProvider implements StorageProvider {
               WHERE score >= $minScore
               RETURN node.name AS name, node.entityType AS entityType, score
               ORDER BY score DESC
+              LIMIT $outLimit
             `,
               {
-                limit: neo4j.int(searchLimit),
+                limit: neo4j.int(Neo4jStorageProvider.vectorK(searchLimit)),
+                outLimit: neo4j.int(searchLimit),
                 embedding: options.queryVector,
                 minScore: minSimilarity,
               }
@@ -2085,7 +2452,14 @@ export class Neo4jStorageProvider implements StorageProvider {
 
               // Get related relations
               const entityNames = entities.map((e) => e.name);
-              const finalGraph = await this.openNodes(entityNames);
+              // openNodes liefert die Datenbank-Reihenfolge -> Rangfolge und Score der Vektorsuche wiederherstellen
+              const scoreByName = new Map<string, number>(
+                vectorResult.records.map((r) => [r.get('name') as string, Number(r.get('score'))])
+              );
+              const finalGraph = Neo4jStorageProvider.rankByScore(
+                await this.openNodes(entityNames),
+                scoreByName
+              );
 
               diagnostics.endTime = Date.now();
               diagnostics.totalTimeTaken = diagnostics.endTime - diagnostics.startTime;
@@ -2192,7 +2566,10 @@ export class Neo4jStorageProvider implements StorageProvider {
           entityNames,
         });
 
-        const finalGraph = await this.openNodes(entityNames);
+        const finalGraph = Neo4jStorageProvider.rankByScore(
+          await this.openNodes(entityNames),
+          new Map<string, number>(filteredResults.map((r) => [r.name as string, Number(r.score)]))
+        );
 
         diagnostics.stepsTaken.push({
           step: 'openNodes',
@@ -2356,7 +2733,7 @@ export class Neo4jStorageProvider implements StorageProvider {
           const batchQuery = `
             MATCH (e:Entity)
             WHERE e.validTo IS NULL
-            RETURN e.name as name, e.observations as observations, e.embedding as embedding
+            RETURN e.name as name, e.entityType as entityType, e.observations as observations, e.embedding as embedding
             ORDER BY e.name
             SKIP $skip
             LIMIT $limit
@@ -2397,9 +2774,11 @@ export class Neo4jStorageProvider implements StorageProvider {
               }
 
               // Generate embedding text
-              const text = observationsArray.length > 0
-                ? observationsArray.join('\n')
-                : entityName;
+              const text = buildEntityEmbeddingText(
+                entityName,
+                record.get('entityType'),
+                observationsArray
+              );
 
               // Generate embedding
               const embedding = await this.embeddingService.generateEmbedding(text);

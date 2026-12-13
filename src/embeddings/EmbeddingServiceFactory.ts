@@ -1,6 +1,8 @@
 import type { EmbeddingService } from './EmbeddingService.js';
 import { DefaultEmbeddingService } from './DefaultEmbeddingService.js';
 import { OpenAIEmbeddingService } from './OpenAIEmbeddingService.js';
+import { OllamaEmbeddingService } from './OllamaEmbeddingService.js';
+import { AzureOpenAIEmbeddingService } from './AzureOpenAIEmbeddingService.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -111,6 +113,40 @@ export class EmbeddingServiceFactory {
       return new DefaultEmbeddingService();
     }
 
+    // Azure OpenAI / Azure AI Foundry (EMBEDDING_PROVIDER=azure)
+    if ((process.env.EMBEDDING_PROVIDER || '').toLowerCase() === 'azure') {
+      const service = new AzureOpenAIEmbeddingService({
+        endpoint: process.env.AZURE_OPENAI_ENDPOINT || '',
+        apiKey: process.env.AZURE_OPENAI_API_KEY || '',
+        deployment: process.env.AZURE_OPENAI_EMBEDDING_DEPLOYMENT || '',
+        dimensions: parseInt(
+          process.env.EMBEDDING_DIMENSIONS || process.env.NEO4J_VECTOR_DIMENSIONS || '3072',
+          10
+        ),
+        apiVersion: process.env.AZURE_OPENAI_API_VERSION || undefined,
+      });
+      logger.info('EmbeddingServiceFactory: Azure OpenAI embedding service created', service.getModelInfo());
+      return service;
+    }
+
+    // Local embeddings via Ollama (EMBEDDING_PROVIDER=ollama)
+    if ((process.env.EMBEDDING_PROVIDER || '').toLowerCase() === 'ollama') {
+      const dims = parseInt(
+        process.env.EMBEDDING_DIMENSIONS || process.env.NEO4J_VECTOR_DIMENSIONS || '1024',
+        10
+      );
+      const service = new OllamaEmbeddingService({
+        baseUrl: process.env.OLLAMA_BASE_URL,
+        model: process.env.OLLAMA_EMBEDDING_MODEL,
+        dimensions: dims,
+      });
+      logger.info('EmbeddingServiceFactory: Ollama embedding service created', {
+        model: service.getModelInfo().name,
+        dimensions: service.getModelInfo().dimensions,
+      });
+      return service;
+    }
+
     const openaiApiKey = process.env.OPENAI_API_KEY;
     const embeddingModel = process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
 
@@ -186,6 +222,14 @@ EmbeddingServiceFactory.registerProvider('openai', (config = {}) => {
 
   return new OpenAIEmbeddingService({
     apiKey: config.apiKey,
+    model: config.model,
+    dimensions: config.dimensions,
+  });
+});
+
+EmbeddingServiceFactory.registerProvider('ollama', (config = {}) => {
+  return new OllamaEmbeddingService({
+    baseUrl: config.baseUrl as string | undefined,
     model: config.model,
     dimensions: config.dimensions,
   });

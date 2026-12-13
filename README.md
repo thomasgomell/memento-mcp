@@ -1,3 +1,90 @@
+# Memento MCP – migRaven-Erweiterung
+
+> Fork von [gannonh/memento-mcp](https://github.com/gannonh/memento-mcp) 0.3.9 (Commit `e984ca6`),
+> erweitert von Thomas Gomell, migRaven GmbH. Stand: 13.12.2026.
+> Die ursprüngliche englische Dokumentation folgt weiter unten.
+
+Läuft unverändert gegen **Neo4j** (Community und Enterprise) und gegen **relate**
+([relatedb.ai](https://relatedb.ai), über Bolt; getestet mit 1.2.0 und 1.6.0).
+Keine Schemaänderung: bestehende Memento-Datenbanken bleiben kompatibel.
+
+## Fehlerbehebungen
+
+- **Relationen nur an aktuellen Versionen.** `create_relations` und `update_relation` hängten
+  Relationen an alle Versionen einer Entität. Jetzt nur an `validTo IS NULL`; alle lesenden
+  Abfragen liefern nur Relationen zwischen aktuellen Versionen.
+- **`delete_observations`** behält Embedding und Relationen der neuen Version.
+- **`search_nodes`** sucht jedes Wort einzeln (alle müssen vorkommen), escaped Sonderzeichen,
+  Standardlimit 100 und meldet `truncated: true`, wenn das Limit erreicht ist.
+- **`semantic_search` sortiert nach Relevanz.** Bisher gingen Rangfolge und Score beim
+  Nachladen der Treffer verloren; die Ergebnisse kamen in Speicherreihenfolge.
+
+## Neue Funktionen und Verhalten
+
+- **Echte Hybridsuche in `semantic_search`** (Standard, `hybrid_search: true`). Vektorsuche und
+  Stichwortsuche werden per gewichteter Reciprocal Rank Fusion zusammengeführt;
+  `semantic_weight` (Standard 0,6) ist der Anteil der Vektorsuche, 1,0 = nur Vektor,
+  0,0 = nur Stichwort. Der Stichwortteil findet jedes relevante Wort auch als Teilwort
+  (wichtig für deutsche Komposita wie „Eigenbedarfs*kündigung*“) und ignoriert Füllwörter.
+  Jeder Treffer enthält `score` (kombiniert, 0–1), `vectorScore`, `keywordScore` und
+  `matchedBy` (`semantisch`, `stichwort`).
+- **Oversampling in der Vektorsuche:** Es werden mindestens 40 bzw. 4 × `limit` Kandidaten
+  (höchstens 500) abgefragt und erst danach gefiltert und gekürzt. Robuster bei
+  approximativen Vektorindizes.
+- **Duplikat-Schutz in `create_entities`:** Ähnliche Namen (z. B. „Nachname, Frau“ ↔
+  „Nachname, Vorname“) werden erkannt, dann wird nichts angelegt. Bewusst anlegen mit
+  `allowDuplicate: true`.
+- **Weiches Löschen:** `delete_entities` und `delete_relations` schließen die aktuelle Version
+  (`validTo`), die Historie bleibt abrufbar.
+- **Wartungs-Tools:** `maintenance_report`, `maintenance_fix` (Standard Probelauf) und
+  `merge_entities` (Standard `dryRun: true`). Es wird nie endgültig gelöscht.
+- **Embedding-Text enthält Name und Typ** (einheitlich für Anlegen, Ändern, Regenerieren).
+  Nach dem Umstieg einmal `regenerate_all_embeddings` ausführen.
+- **Weitere Embedding-Anbieter:** Azure OpenAI / Azure AI Foundry und lokal über Ollama.
+
+## Umgebungsvariablen (zusätzlich zu den originalen)
+
+| Variable | Standard | Bedeutung |
+|---|---|---|
+| `EMBEDDING_PROVIDER` | leer = OpenAI | `azure` oder `ollama` |
+| `AZURE_OPENAI_ENDPOINT` | – | z. B. `https://<resource>.openai.azure.com` |
+| `AZURE_OPENAI_API_KEY` | – | Schlüssel der Azure-Ressource |
+| `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | – | Deployment-Name, z. B. `text-embedding-3-large` |
+| `AZURE_OPENAI_API_VERSION` | – | optional |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama-Server |
+| `OLLAMA_EMBEDDING_MODEL` | `bge-m3` | z. B. `qwen3-embedding:8b` |
+| `OLLAMA_EMBEDDING_TRUNCATE` | `false` | längere Vektoren auf die Index-Dimension kürzen und normieren |
+| `OLLAMA_QUERY_INSTRUCTION` | qwen3-Standardtext | Suchanweisung für Anfragen, `""` = aus |
+| `EMBEDDING_DIMENSIONS` | `NEO4J_VECTOR_DIMENSIONS` | erwartete Dimension |
+| `MEMENTO_SOFT_DELETE` | `true` | `false` = endgültiges Löschen wie in 0.3.9 |
+| `MEMENTO_MAINTENANCE_WRITE` | `true` | `false` = Wartungs-Tools nur lesend bzw. Probelauf |
+| `MEMENTO_FULLTEXT_SEARCH` | `false` | **experimentell:** `search_nodes` über einen Volltext-Index |
+
+**Zu `MEMENTO_FULLTEXT_SEARCH`:** Der Volltext-Index findet nur Wortanfänge, keine Teilwörter.
+Bei deutschen Inhalten fehlen dadurch Treffer in zusammengesetzten Wörtern
+(„Rechnung“ findet „Abrechnung“ nicht). Bei kleinen bis mittleren Graphen ist er zudem nicht
+schneller als der Regex-Scan. Deshalb standardmäßig aus.
+
+## Hinweise für gemeinsam genutzte Datenbanken
+
+- Weiches Löschen und Zusammenführen hinterlassen geschlossene Versionen. Andere Anwendungen
+  auf derselben Datenbank müssen mit `WHERE e.validTo IS NULL` (und `r.validTo IS NULL`)
+  lesen, sonst erscheinen gelöschte Einträge wieder. Bis das geprüft ist:
+  `MEMENTO_SOFT_DELETE=false` und `MEMENTO_MAINTENANCE_WRITE=false`.
+- Gespeicherte Embeddings und Suchanfragen müssen immer mit demselben Modell und derselben
+  Dimension erzeugt werden – für alle Clients einer Datenbank.
+
+## relate statt Neo4j
+
+Memento spricht relate über Bolt wie eine Neo4j-Instanz, z. B.:
+
+```
+relate serve --database brain.rl --host 127.0.0.1 --bolt 7690 --http 7477
+NEO4J_URI=bolt://localhost:7690  NEO4J_DATABASE=neo4j
+```
+
+---
+
 # Memento MCP: A Knowledge Graph Memory System for LLMs
 
 ![Memento MCP Logo](assets/memento-logo-gray.svg)

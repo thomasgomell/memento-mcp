@@ -236,10 +236,13 @@ export class Neo4jVectorStore implements VectorStore {
           WHERE score >= $minScore
           RETURN node.name AS id, node.entityType AS entityType, score AS similarity
           ORDER BY score DESC
+          LIMIT $outLimit
         `,
           {
             indexName: this.indexName,
-            limit: neo4j.int(Math.floor(limit)),
+            // Oversampling: approximativer Index -> mehr Kandidaten holen, danach kuerzen
+            limit: neo4j.int(Math.min(500, Math.max(Math.floor(limit) * 4, 40))),
+            outLimit: neo4j.int(Math.floor(limit)),
             embedding: queryVector,
             minScore: minSimilarity,
           }

@@ -98,6 +98,15 @@ export class EmbeddingService implements IEmbeddingService {
   }
 
   /**
+   * Generate an embedding for a search query. Models trained with query
+   * instructions (e.g. qwen3-embedding) override this; documents are embedded
+   * with generateEmbedding() unchanged.
+   */
+  async generateQueryEmbedding(query: string): Promise<number[]> {
+    return this.generateEmbedding(query);
+  }
+
+  /**
    * Get information about the embedding model
    *
    * @returns Model information
